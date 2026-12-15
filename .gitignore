@@ -33,6 +33,8 @@ logs/
 _temp/
 __pycache__/
 *.pyc
+/tools/ai/map_pack.json
+/tools/runs/
 
 # 系统文件
 Thumbs.db

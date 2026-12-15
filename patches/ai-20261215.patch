@@ -1,0 +1,687 @@
+diff --git a/src/AwardHealth.cs b/src/AwardHealth.cs
+index f5787d2..44a5aee 100644
+--- a/src/AwardHealth.cs
++++ b/src/AwardHealth.cs
+@@ -67,6 +67,11 @@ public class AwardHealth : MonoBehaviour
+ 
+ 	private bool DoBuffer(Hero hero)
+ 	{
++		HeroAI ai = hero.GetComponent<HeroAI>();
++		if (ai && !GameNetwork.isClient)
++		{
++			Debug.Log("[AI] pickup kind=Health targeted=" + ai.PursuingPickup(base.transform));
++		}
+ 		awardBuffer.enabled = false;
+ 		base.enabled = true;
+ 		activeSign.enabled = false;
+diff --git a/src/AwardSP.cs b/src/AwardSP.cs
+index 2db6d97..d4ca5b7 100644
+--- a/src/AwardSP.cs
++++ b/src/AwardSP.cs
+@@ -67,6 +67,11 @@ public class AwardSP : MonoBehaviour
+ 
+ 	private bool DoBuffer(Hero hero)
+ 	{
++		HeroAI ai = hero.GetComponent<HeroAI>();
++		if (ai && !GameNetwork.isClient)
++		{
++			Debug.Log("[AI] pickup kind=SP targeted=" + ai.PursuingPickup(base.transform));
++		}
+ 		awardBuffer.enabled = false;
+ 		base.enabled = true;
+ 		activeSign.enabled = false;
+diff --git a/src/CheckPoint.cs b/src/CheckPoint.cs
+index 9473402..5a41a33 100644
+--- a/src/CheckPoint.cs
++++ b/src/CheckPoint.cs
+@@ -85,13 +85,18 @@ public class CheckPoint : MonoBehaviour
+ 
+ 	public void trySave(Hero pHero)
+ 	{
++		if (!pHero || !pHero.spawn || pHero.spawn.characterInfo == null)
++		{
++			return;
++		}
+ 		HeroSpawn spawn = pHero.spawn;
+ 		if (needSave(spawn))
+ 		{
+ 			save(spawn);
+-			if (GameNetwork.isServer)
++			GameNetworkView view = GetComponent<GameNetworkView>();
++			if (GameNetwork.isServer && view && spawn.playerElement != null)
+ 			{
+-				GetComponent<GameNetworkView>().RPC(CheckPointCheck, RPCMode.Others, (byte)pHero.spawn.playerElement.heroIndex);
++				view.RPC(CheckPointCheck, RPCMode.Others, (byte)spawn.playerElement.heroIndex);
+ 			}
+ 		}
+ 	}
+diff --git a/src/GameNetwork.cs b/src/GameNetwork.cs
+index 5c30b89..cf6b08e 100644
+--- a/src/GameNetwork.cs
++++ b/src/GameNetwork.cs
+@@ -58,6 +58,7 @@ public static class GameNetwork
+ 	private static string _playerName;
+ 
+ 	private static string _mapName;
++	internal const string MechaMap = "沙漠小镇机甲版@Map_0";
+ 
+ 	private static byte[] _mapHash;
+ 
+@@ -325,7 +326,8 @@ public static class GameNetwork
+ 		zzPlayerConfigControl.Init();
+ 		_playerName = CheckName(zzPlayerConfigControl.getString("playerName"));
+ 		Debug.Log("_playerName " + _playerName);
+-		mapName = WMGameConfig.findAvailableMap();
++		mapName = IwAIOption.SelfAiPlay && WMGameConfig.checkMapAvailable(MechaMap)
++			? MechaMap : WMGameConfig.findAvailableMap();
+ 		WMGameConfig.volume = zzPlayerConfigControl.getInt("volume");
+ 		WMGameConfig.bgmVolume = zzPlayerConfigControl.getInt("bgmVolume");
+ 		ProgramInit();
+diff --git a/src/GameScene.cs b/src/GameScene.cs
+index fa2f362..b215f12 100644
+--- a/src/GameScene.cs
++++ b/src/GameScene.cs
+@@ -217,6 +217,7 @@ public class GameScene : MessageStream
+ 
+ 	private void Start()
+ 	{
++		HeroAI.ResetMatchStats();
+ 		if (actionBeforeStart != null)
+ 		{
+ 			actionBeforeStart(this);
+diff --git a/src/HeroAI.cs b/src/HeroAI.cs
+index 2f72054..95ce3b1 100644
+--- a/src/HeroAI.cs
++++ b/src/HeroAI.cs
+@@ -26,6 +26,23 @@ using UnityEngine;
+ /// </summary>
+ public class HeroAI : MonoBehaviour
+ {
++	internal static int matchSkill;
++	internal static int matchGank;
++	internal static int matchStuck;
++	internal static int matchSiege;
++	internal static int matchTowerFlee;
++	internal static int matchGankBlocked;
++
++	internal static void ResetMatchStats()
++	{
++		matchSkill = 0;
++		matchGank = 0;
++		matchStuck = 0;
++		matchSiege = 0;
++		matchTowerFlee = 0;
++		matchGankBlocked = 0;
++	}
++
+ 	public struct HeroAISetting
+ 	{
+ 		public float firstTime;
+@@ -313,6 +330,8 @@ public class HeroAI : MonoBehaviour
+ 	private float nextLaneScanTime;
+ 
+ 	private int lastLaneCrowd;
++	private Transform laneEnemy;
++	private float nextLaneRedirectLog;
+ 
+ 	// ---- 拆塔 ----
+ 
+@@ -391,6 +410,12 @@ public class HeroAI : MonoBehaviour
+ 
+ 	/// <summary>推进锚点缓存（敌方出生点 / 最远据点）。</summary>
+ 	private Transform pushAnchor;
++	private Stronghold lanePost;
++	private bool laneAssigned;
++	private bool laneReached;
++	private float laneRetryTime;
++	private float laneDeadline;
++	private bool splitOpening;
+ 
+ 	private float nextAnchorScanTime;
+ 
+@@ -403,6 +428,11 @@ public class HeroAI : MonoBehaviour
+ 	private Transform currentPickup;
+ 
+ 	private float nextPickupScanTime;
++	private bool cachedRetreatPickup;
++	private float mechaSpDistance;
++	private bool sharePickups;
++	private readonly System.Collections.Generic.List<Transform> claimedPickups =
++		new System.Collections.Generic.List<Transform>(2);
+ 
+ 	// ---- 吃补给点的可达性处理 ----
+ 
+@@ -482,6 +512,9 @@ public class HeroAI : MonoBehaviour
+ 	// ---- 卡点记忆：同一小片区域反复卡 = 这条路走不通，要从死角里拽出来 ----
+ 	private Vector2 stuckHotPos;
+ 	private int stuckHotCount;
++	private float backoffUntil;
++	private float backoffStartX;
++	private float backoffGoalX;
+ 	/// <summary>两次"卡在同一片"的距离阈值（格）。</summary>
+ 	public float stuckHotRadius = 3f;
+ 
+@@ -599,6 +632,7 @@ public class HeroAI : MonoBehaviour
+ 		lastAiTuneRevision = AiTune.revision;
+ 
+ 		AISetting = heroAISettings[index];
++		laneDeadline = hero.spawn && hero.spawn.rebirthTargetTime == 0 ? Time.time + 30f : 0f;
+ 		nextSearchTime = Time.time + AISetting.firstTime;
+ 		lastTargetDirection = -1;
+ 		hero.life.addDieCallback(OnDead);
+@@ -637,6 +671,9 @@ public class HeroAI : MonoBehaviour
+ 		lowHealthRate = TP("lowHealthRate", 0.5f);
+ 		laneScanRadius = TP("laneScanRadius", 12f);
+ 		pickupSearchDistance = TP("pickupSearchDistance", 45f);
++		mechaSpDistance = TP("mechaSpDistance", 12f);
++		splitOpening = GameNetwork.mapName == GameNetwork.MechaMap && AiTune.GetInt("mechaSplitOpening", 0) != 0;
++		sharePickups = AiTune.GetInt("mechaSharePickups", 1) != 0;
+ 		lowSpRate = TP("lowSpRate", 0.2f);
+ 		pickupHealthRate = TP("pickupHealthRate", 0.7f);
+ 		laneScanInterval = TP("laneScanInterval", 0.6f);
+@@ -950,6 +987,7 @@ public class HeroAI : MonoBehaviour
+ 			lastCombatTime = Time.time;
+ 			lastSkillCastTime = Time.time;
+ 			statSkillCasts++;
++			matchSkill++;
+ 			// 诊断：本轮起"能放就放"，这条日志用于核实技能密度是否真的上来
+ 			if (Time.time >= nextSkillCastDiagTime)
+ 			{
+@@ -1134,6 +1172,7 @@ public class HeroAI : MonoBehaviour
+ 		fireTarget = pTarget.gameObject;
+ 		agentLastCommandTime = Time.time;
+ 		statSkillCasts++;
++		matchSkill++;
+ 		return true;
+ 	}
+ 
+@@ -1316,6 +1355,7 @@ public class HeroAI : MonoBehaviour
+ 					&& CountAlliesInRange(towerThreatRange) < siegeDangerAllies)
+ 				{
+ 					statGankBlockedByTower++;
++					matchGankBlocked++;
+ 					continue;
+ 				}
+ 			}
+@@ -1445,6 +1485,7 @@ public class HeroAI : MonoBehaviour
+ 			if (mode != AIMode.retreat)
+ 			{
+ 				statTowerFlee++;
++				matchTowerFlee++;
+ 			}
+ 			mode = AIMode.retreat;
+ 			return;
+@@ -1499,7 +1540,19 @@ public class HeroAI : MonoBehaviour
+ 		// 旧逻辑只看 SP，于是 AI 半血还硬顶着兵线打，从不吃地图上的回血点。
+ 		bool needSp = CurrentSpRate() < lowSpRate;
+ 		bool needHp = myRate < pickupHealthRate;
+-		if (needSp || needHp)
++		bool holdFormation = false;
++		if ((needSp || needHp) && coverAllies >= Mathf.Max(coverAllyCount, siegeMinAllies)
++			&& myRate >= siegeMinHealthRate && !hurtRecently)
++		{
++			ScanSiegeTarget();
++			holdFormation = siegeTarget && siegeTargetLife
++				&& Vector3.Distance(base.transform.position, siegeTarget.position) <= siegeSearchRange;
++			if (holdFormation && mode == AIMode.contestPickup)
++			{
++				Debug.Log("[AI] hold formation near building");
++			}
++		}
++		if ((needSp || needHp) && !holdFormation)
+ 		{
+ 			Transform spPoint = FindPickup();
+ 			if ((bool)spPoint)
+@@ -1591,6 +1644,7 @@ public class HeroAI : MonoBehaviour
+ 			if (mode == AIMode.gank)
+ 			{
+ 				statGankEntries++;
++				matchGank++;
+ 			}
+ 			lastStatMode = mode;
+ 		}
+@@ -1610,6 +1664,9 @@ public class HeroAI : MonoBehaviour
+ 		nextLaneScanTime = Time.time + laneScanInterval;
+ 		Collider[] hits = Physics.OverlapSphere(base.transform.position, laneScanRadius, (int)enemy);
+ 		int count = 0;
++		laneEnemy = null;
++		float nearest = float.MaxValue;
++		bool localLane = GameNetwork.mapName == GameNetwork.MechaMap;
+ 		for (int i = 0; i < hits.Length; i++)
+ 		{
+ 			Collider c = hits[i];
+@@ -1618,9 +1675,19 @@ public class HeroAI : MonoBehaviour
+ 				continue;
+ 			}
+ 			// 只数小兵，不算英雄建筑
+-			if ((bool)c.GetComponentInParent<Soldier>())
++			Soldier soldier = c.GetComponentInParent<Soldier>();
++			if (soldier)
+ 			{
+ 				count++;
++				if (localLane)
++				{
++					Vector3 delta = soldier.transform.position - base.transform.position;
++					if (Mathf.Abs(delta.y) <= 4f && delta.sqrMagnitude < nearest)
++					{
++						laneEnemy = soldier.transform;
++						nearest = delta.sqrMagnitude;
++					}
++				}
+ 			}
+ 		}
+ 		lastLaneCrowd = count;
+@@ -1631,25 +1698,65 @@ public class HeroAI : MonoBehaviour
+ 	/// 找一个可以去的补给点。
+ 	/// 缺血优先回血点；SP 不足时优先回黄点。
+ 	/// </summary>
+-	private Transform FindPickup()
++	internal bool PursuingPickup(Transform point)
++	{
++		return isActiveAndEnabled && (mode == AIMode.contestPickup || mode == AIMode.retreat)
++			&& pickupInProgress == point && currentPickup == point;
++	}
++
++	private void CollectTeamPickups()
++	{
++		if (!hero || !hero.spawn || GameNetwork.players == null)
++		{
++			return;
++		}
++		foreach (PlayerElement player in GameNetwork.players)
++		{
++			if (!player || player.race != hero.spawn.race || !player.spawn)
++			{
++				continue;
++			}
++			Hero other = player.spawn.hero;
++			if (!other || other == hero || !other.life || !other.life.isAlive())
++			{
++				continue;
++			}
++			HeroAI teammate = other.GetComponent<HeroAI>();
++			if (teammate && teammate.currentPickup && teammate.PursuingPickup(teammate.currentPickup))
++			{
++				claimedPickups.Add(teammate.currentPickup);
++			}
++		}
++	}
++
++	private Transform FindPickup(bool retreating = false)
+ 	{
+-		if (Time.time < nextPickupScanTime)
++		if (Time.time < nextPickupScanTime && retreating == cachedRetreatPickup
++			&& (!currentPickup || PickupPointRegistry.IsAvailable(currentPickup)))
+ 		{
+ 			return currentPickup;
+ 		}
++		cachedRetreatPickup = retreating;
+ 		nextPickupScanTime = Time.time + 1.5f;
+ 		// 血量低于 pickupHealthRate(0.7) 就优先血包；否则优先黄点。
+ 		bool needHealth = SelfHealthRate() < pickupHealthRate;
++		bool local = !retreating && GameNetwork.mapName == GameNetwork.MechaMap;
++		claimedPickups.Clear();
++		if (local && sharePickups)
++		{
++			CollectTeamPickups();
++		}
+ 		currentPickup = PickupPointRegistry.FindNearest(
+ 			base.transform.position, needHealth, pickupSearchDistance,
+-			pickupMaxVerticalDelta, IsPickupBlocked);
++			pickupMaxVerticalDelta, IsPickupBlocked, retreating ? (float?)spawn.position.x : null,
++			local ? mechaSpDistance : pickupSearchDistance);
+ 		return currentPickup;
+ 	}
+ 
+ 	/// <summary>这个补给点是否在拉黑期内。</summary>
+ 	private bool IsPickupBlocked(Transform pPoint)
+ 	{
+-		if (!(bool)pPoint)
++		if (!(bool)pPoint || claimedPickups.Contains(pPoint))
+ 		{
+ 			return true;
+ 		}
+@@ -1716,8 +1823,9 @@ public class HeroAI : MonoBehaviour
+ 		float dy = pk.position.y - me.y;
+ 
+ 		// 已经贴到点了但吃不到（多半高度差），先跳一下
+-		if (dx <= 1.6f && dy > 0.6f && dy <= 3.2f)
++		if (dx <= 1.6f && dy > 0.6f && dy <= 3.25f)
+ 		{
++			actionCommand.FaceDown = false;
+ 			actionCommand.Jump = true;
+ 		}
+ 
+@@ -1866,6 +1974,7 @@ public class HeroAI : MonoBehaviour
+ 		}
+ 		int after = siegeTargetLife.lifeValue;
+ 		statSiegeHits++;
++		matchSiege++;
+ 		if (statSiegeHits % 8 == 1)
+ 		{
+ 			Debug.Log(string.Concat("[AI] siege dmg=", atk,
+@@ -2068,6 +2177,60 @@ public class HeroAI : MonoBehaviour
+ 		return pushAnchor;
+ 	}
+ 
++	private Transform OpeningLane()
++	{
++		if (!spawn || !hero || !hero.spawn || agentLockMode)
++		{
++			return null;
++		}
++		IWHeroType role = hero.spawn.heroType;
++		if (role == IWHeroType.unknow)
++		{
++			return null;
++		}
++		bool upper = role == IWHeroType.battleFrontHero;
++		Race team = hero.spawn.race;
++		if (!laneAssigned && Time.time >= laneRetryTime)
++		{
++			laneRetryTime = Time.time + 1f;
++			foreach (Stronghold post in StrongholdRegistry.All)
++			{
++				if (!post || post.owner != team || !post.occupied)
++				{
++					continue;
++				}
++				float height = post.transform.position.y - spawn.position.y;
++				if (upper ? height > 6f : height < -6f)
++				{
++					lanePost = post;
++					laneAssigned = true;
++					Debug.Log(string.Concat("[AI] lane assigned team=", team, " role=", role, " upper=", upper));
++					break;
++				}
++			}
++		}
++		if (!lanePost || lanePost.owner != team || !lanePost.occupied)
++		{
++			return null;
++		}
++		Vector3 goal = lanePost.transform.position;
++		Vector3 here = base.transform.position;
++		if (Mathf.Abs(goal.y - here.y) <= 3f || Mathf.Abs(here.x - spawn.position.x) >= Mathf.Abs(goal.x - spawn.position.x) - 3f)
++		{
++			laneReached = true;
++			pushAnchor = null;
++			Debug.Log(string.Concat("[AI] lane exit team=", team, " role=", role, " y=", here.y,
++				" aligned=", Mathf.Abs(goal.y - here.y) <= 3f));
++			Transform anchor = FindPushAnchor();
++			if (anchor)
++			{
++				front = anchor;
++			}
++			return front;
++		}
++		return lanePost.transform;
++	}
++
+ 	/// <summary>自己是否在己方出生点附近（=赖在家里）。</summary>
+ 	private bool IsAtHome()
+ 	{
+@@ -2104,11 +2267,16 @@ public class HeroAI : MonoBehaviour
+ 		case AIMode.retreat:
+ 			{
+ 				// 有可用医疗点就先去吃，否则退到己方塔下
+-				Transform pickup = FindPickup();
+-				if ((bool)pickup && SelfHealthRate() < lowHealthRate)
++				if ((bool)spawn && SelfHealthRate() < lowHealthRate)
+ 				{
+-					return pickup;
++					Transform medical = FindPickup(true);
++					if ((bool)medical)
++					{
++						return medical;
++					}
+ 				}
++				currentPickup = null;
++				nextPickupScanTime = 0f;
+ 				Transform tower = FindOwnTower();
+ 				if ((bool)tower)
+ 				{
+@@ -2126,6 +2294,27 @@ public class HeroAI : MonoBehaviour
+ 		case AIMode.farmLane:
+ 		case AIMode.pushLane:
+ 			{
++				if (mode == AIMode.farmLane && !agentLockMode && front && laneEnemy
++					&& laneEnemy.gameObject.layer != layers.deadObject
++					&& Mathf.Abs(front.position.y - base.transform.position.y) > 8f
++					&& Mathf.Abs(laneEnemy.position.y - base.transform.position.y) <= 4f)
++				{
++					if (Time.time >= nextLaneRedirectLog && IwAIOption.SelfAiPlay)
++					{
++						nextLaneRedirectLog = Time.time + 4f;
++						Debug.Log(string.Concat("[AI] lane redirect id=", GetInstanceID(),
++							" y=", base.transform.position.y, " old=", front.position.y, " new=", laneEnemy.position.y));
++					}
++					return laneEnemy;
++				}
++				if (splitOpening && mode == AIMode.pushLane && !laneReached && Time.time < laneDeadline)
++				{
++					Transform waypoint = OpeningLane();
++					if (waypoint)
++					{
++						return waypoint;
++					}
++				}
+ 				// 若"前线目标"其实还缩在自家门口（小兵刚出门/没人），
+ 				// 就朝敌方出生点方向推进，避免 AI 跟着自家小兵在家门口晃。
+ 				if ((bool)front && (bool)spawn)
+@@ -2202,7 +2391,7 @@ public class HeroAI : MonoBehaviour
+ 			stuckRetry = 0;
+ 			return false;
+ 		}
+-		if ((bool)hero && !hero.life.isAlive())
++		if (!hero || !hero.life || !hero.life.isAlive())
+ 		{
+ 			return false;
+ 		}
+@@ -2211,6 +2400,26 @@ public class HeroAI : MonoBehaviour
+ 		{
+ 			return false;
+ 		}
++		if (GameNetwork.mapName == GameNetwork.MechaMap)
++		{
++			Vector2 delta = (Vector2)pathAgent.targetPosition - now;
++			IwTilePathAgent.MotionCommand motion = pathAgent.lastMotionCommand;
++			bool arrived = Mathf.Abs(delta.x) < 0.5f && Mathf.Abs(delta.y) < 1f;
++			if (IwAIOption.SelfAiPlay)
++			{
++				Debug.Log(string.Concat("[AI] stationary id=", GetInstanceID(), " mode=", mode,
++					" xy=", now.ToString("F2"), " delta=", delta.ToString("F2"),
++					" move=", motion.x, ",", motion.y, " firing=", hero.firing,
++					" locked=", (bool)hero.nowAction && !hero.nowAction.canMove,
++					" arrived=", arrived, " retry=", stuckRetry));
++			}
++			if (arrived)
++			{
++				stuckCount = 0;
++				stuckRetry = 0;
++				return false;
++			}
++		}
+ 		if (Time.time < stuckCooldownTime)
+ 		{
+ 			return true;
+@@ -2218,6 +2427,7 @@ public class HeroAI : MonoBehaviour
+ 		stuckCooldownTime = Time.time + 0.5f;
+ 		stuckRetry++;
+ 		statStuckRecoveries++;
++		matchStuck++;
+ 		if (stuckRetry == 1)
+ 		{
+ 			// 先跳一下（单向平台 / 台阶）
+@@ -2273,16 +2483,17 @@ public class HeroAI : MonoBehaviour
+ 			PausePath();
+ 			stuckRetry = 0;
+ 			stuckCount = 0;
+-			if (stuckHotCount >= 2 && (bool)spawn)
++			if (stuckHotCount >= 2 && spawn && !agentLockMode)
+ 			{
+-				float sign = (spawn.position.x >= base.transform.position.x) ? 1f : -1f;
+-				Vector2 p2 = base.transform.position;
+-				processAim(new IVector2(
+-					ifloat.ConvertToData(p2.x - sign * 5f),
+-					ifloat.ConvertToData(p2.y + 2f)));
+-				Debug.Log(string.Concat("[AI] stuck hotspot x2 at ",
+-					p2.x.ToString("0"), ",", p2.y.ToString("0"), " -> back off"));
+ 				stuckHotCount = 0;
++				backoffStartX = now.x;
++				backoffGoalX = Mathf.MoveTowards(now.x, spawn.position.x, 3f);
++				if (Mathf.Abs(backoffGoalX - now.x) > 0.5f)
++				{
++					backoffUntil = Time.time + 0.65f;
++					processAim(new IVector2(ifloat.ConvertToData(backoffGoalX), ifloat.ConvertToData(now.y)));
++					Debug.Log(string.Concat("[AI] stuck hotspot x2 at ", now.ToString("F2"), " backoff=", backoffGoalX));
++				}
+ 			}
+ 			return true;
+ 		}
+@@ -2464,13 +2675,28 @@ public class HeroAI : MonoBehaviour
+ 			num3 += 1f;
+ 			num4 -= 0.4f;
+ 		}
+-		if (wantStand && Mathf.Abs(position2.y - position.y) < 2f && num2 < num3 && num2 > num4)
++		if (backoffUntil > 0f && (agentLockMode || Time.time >= backoffUntil ||
++			Mathf.Abs(position2.x - backoffGoalX) <= 0.5f || !pathAgent.pathing))
++		{
++			if (IwAIOption.SelfAiPlay)
++			{
++				float progress = (position2.x - backoffStartX) * Mathf.Sign(backoffGoalX - backoffStartX);
++				Debug.Log("[AI] backoff progress=" + progress.ToString("F2"));
++			}
++			backoffUntil = 0f;
++		}
++		if (backoffUntil > 0f)
++		{
++			processAim(new IVector2(ifloat.ConvertToData(backoffGoalX), ifloat.ConvertToData(position2.y)));
++		}
++		else if (wantStand && Mathf.Abs(position2.y - position.y) < 2f && num2 < num3 && num2 > num4)
+ 		{
+ 			PausePath();
+ 		}
+ 		else
+ 		{
+-			processAim(new IVector2(ifloat.ConvertToData(position.x + num * AISetting.standOffset), ifloat.ConvertToData(position.y)));
++			float offset = moveTarget == currentPickup ? 0f : num * AISetting.standOffset;
++			processAim(new IVector2(ifloat.ConvertToData(position.x + offset), ifloat.ConvertToData(position.y)));
+ 		}
+ 		actionCommandControl.setCommand(actionCommand);
+ 		hero.GetCommand();
+diff --git a/src/IwSelfCheck.cs b/src/IwSelfCheck.cs
+index 012750a..691487b 100644
+--- a/src/IwSelfCheck.cs
++++ b/src/IwSelfCheck.cs
+@@ -74,13 +74,13 @@ public class IwSelfCheck : MonoBehaviour
+ 		int gankNow = 0;
+ 		int roamNow = 0;
+ 		int stuckNow = 0;
+-		int totalSkill = 0;
+-		int totalGank = 0;
+-		int totalStuck = 0;
++		int totalSkill = HeroAI.matchSkill;
++		int totalGank = HeroAI.matchGank;
++		int totalStuck = HeroAI.matchStuck;
+ 		int siegeNow = 0;
+-		int totalSiege = 0;
+-		int totalTowerFlee = 0;
+-		int totalGankBlocked = 0;
++		int totalSiege = HeroAI.matchSiege;
++		int totalTowerFlee = HeroAI.matchTowerFlee;
++		int totalGankBlocked = HeroAI.matchGankBlocked;
+ 		for (int i = 0; i < ais.Length; i++)
+ 		{
+ 			HeroAI ai = ais[i];
+@@ -88,8 +88,6 @@ public class IwSelfCheck : MonoBehaviour
+ 			{
+ 				continue;
+ 			}
+-			totalTowerFlee += ai.statTowerFlee;
+-			totalGankBlocked += ai.statGankBlockedByTower;
+ 			bool usingSkill = (bool)ai.hero.nowAction
+ 				&& (ai.hero.nowAction == ai.hero.action1
+ 					|| ai.hero.nowAction == ai.hero.action2
+@@ -110,14 +108,10 @@ public class IwSelfCheck : MonoBehaviour
+ 			{
+ 				siegeNow++;
+ 			}
+-			totalSiege += ai.statSiegeHits;
+ 			if (ai.stuckRetry > 0)
+ 			{
+ 				stuckNow++;
+ 			}
+-			totalSkill += ai.statSkillCasts;
+-			totalGank += ai.statGankEntries;
+-			totalStuck += ai.statStuckRecoveries;
+ 		}
+ 		pSb.AppendLine(string.Concat(TAG, " 即时: 放技能=", skillNow, " 追击=", gankNow,
+ 			" 游走=", roamNow, " 拆塔中=", siegeNow, " 自救中=", stuckNow));
+diff --git a/src/PickupPointRegistry.cs b/src/PickupPointRegistry.cs
+index 593aff0..a372dfb 100644
+--- a/src/PickupPointRegistry.cs
++++ b/src/PickupPointRegistry.cs
+@@ -86,6 +86,18 @@ public static class PickupPointRegistry
+ 		}
+ 	}
+ 
++	internal static bool IsAvailable(Transform point)
++	{
++		foreach (Entry entry in all)
++		{
++			if (entry.transform == point)
++			{
++				return entry.available == null || entry.available();
++			}
++		}
++		return false;
++	}
++
+ 	/// <summary>
+ 	/// 找离 from 最近的可用补给点。
+ 	/// pPreferHealth 为 true 时优先回血点，否则优先回黄点（都能用则按距离）。
+@@ -97,6 +109,13 @@ public static class PickupPointRegistry
+ 	/// <param name="pIsBlocked">黑名单判定，返回 true 表示这个点当前不可选。</param>
+ 	public static Transform FindNearest(Vector3 pFrom, bool pPreferHealth, float pMaxDistance,
+ 		float pMaxVerticalDelta = 999f, System.Func<Transform, bool> pIsBlocked = null)
++	{
++		return FindNearest(pFrom, pPreferHealth, pMaxDistance, pMaxVerticalDelta, pIsBlocked, null);
++	}
++
++	internal static Transform FindNearest(Vector3 pFrom, bool pPreferHealth, float pMaxDistance,
++		float pMaxVerticalDelta, System.Func<Transform, bool> pIsBlocked, float? retreatHomeX,
++		float maxSpDistance = float.MaxValue)
+ 	{
+ 		Prune();
+ 		Transform best = null;
+@@ -108,6 +127,11 @@ public static class PickupPointRegistry
+ 			{
+ 				continue;
+ 			}
++			if (retreatHomeX.HasValue && (e.kind != PointKind.health ||
++				Mathf.Abs(e.transform.position.x - retreatHomeX.Value) > Mathf.Abs(pFrom.x - retreatHomeX.Value)))
++			{
++				continue;
++			}
+ 			if (e.available != null && !e.available())
+ 			{
+ 				continue;
+@@ -117,12 +141,15 @@ public static class PickupPointRegistry
+ 				continue;
+ 			}
+ 			// 高度差过滤：跳不上去的点不选
+-			if (Mathf.Abs(e.transform.position.y - pFrom.y) > pMaxVerticalDelta)
++			Vector3 delta = e.transform.position - pFrom;
++			bool shortJump = !retreatHomeX.HasValue && pMaxVerticalDelta >= 2f
++				&& Mathf.Abs(delta.x) <= 5f && delta.y > 0f && delta.y <= 3.25f;
++			if (!shortJump && Mathf.Abs(delta.y) > pMaxVerticalDelta)
+ 			{
+ 				continue;
+ 			}
+ 			float d = Vector3.Distance(pFrom, e.transform.position);
+-			if (d > pMaxDistance)
++			if (d > pMaxDistance || (e.kind == PointKind.sp && d > maxSpDistance))
+ 			{
+ 				continue;
+ 			}
